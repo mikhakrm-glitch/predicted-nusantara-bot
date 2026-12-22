@@ -58,7 +58,17 @@ class TestPredictedBot(unittest.TestCase):
         closes = [100.0] * 240
         highs = [100.1] * 240
         vols = [2000.0] * 240
-        snap = compute_symbol_snapshot("ALGO-USD", closes, highs, vols, live_price=101.0, live_5m_ret=0.009, live_5m_vol=40000.0)
+        snap = compute_symbol_snapshot(
+            "ALGO-USD",
+            closes,
+            highs,
+            vols,
+            live_price=101.0,
+            live_5m_ret=0.009,
+            live_5m_vol=40000.0,
+            live_1m_ret=0.004,
+            live_1m_vol=9000.0,
+        )
         assert snap is not None
         btc = SymbolSnapshot("BTC-USD", 45000.0, 0.001, 0.002, 0.003, 0.004, 0.01, 0.001, 45100.0, 300000.0, 1.1)
         eth = SymbolSnapshot("ETH-USD", 1470.0, 0.001, 0.002, 0.003, 0.004, 0.01, 0.001, 1475.0, 200000.0, 1.1)

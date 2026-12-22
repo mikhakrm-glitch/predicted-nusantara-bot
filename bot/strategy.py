@@ -87,6 +87,8 @@ def compute_symbol_snapshot(
     live_price: float,
     live_5m_ret: float | None = None,
     live_5m_vol: float | None = None,
+    live_1m_ret: float | None = None,
+    live_1m_vol: float | None = None,
 ) -> SymbolSnapshot | None:
     """Build normalized multi-horizon feature snapshot for one symbol."""
     if len(closes_1m) < 62 or live_price <= 0.0:
@@ -98,7 +100,7 @@ def compute_symbol_snapshot(
     prev60 = closes_1m[-61]
     prev4h = closes_1m[-241] if len(closes_1m) >= 241 else closes_1m[0]
 
-    r1m = live_price / prev1 - 1.0
+    r1m = live_1m_ret if live_1m_ret is not None else (live_price / prev1 - 1.0)
     r5m = live_5m_ret if live_5m_ret is not None else (live_price / prev5 - 1.0)
     r15m = live_price / prev15 - 1.0
     r60m = live_price / prev60 - 1.0
@@ -110,12 +112,12 @@ def compute_symbol_snapshot(
 
     vol_5m_usd = (live_5m_vol / 5.0) if live_5m_vol is not None else (sum(vols_1m[-5:]) / 5.0)
     vol_60m_avg = sum(vols_1m[-61:-1]) / 60.0
-    current_bar_vol = vols_1m[-1]
-    if live_5m_vol is not None:
-        # Approximate instantaneous 1m pace from rolling 5m quote volume
-        effective_1m_vol = max(current_bar_vol, live_5m_vol / 5.0 * 1.4)
+    if live_1m_vol is not None:
+        effective_1m_vol = max(vols_1m[-1], live_1m_vol)
+    elif live_5m_vol is not None:
+        effective_1m_vol = max(vols_1m[-1], live_5m_vol / 5.0 * 1.4)
     else:
-        effective_1m_vol = current_bar_vol
+        effective_1m_vol = vols_1m[-1]
     vol_ratio = effective_1m_vol / max(vol_60m_avg, 1.0)
 
     return SymbolSnapshot(

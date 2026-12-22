@@ -173,6 +173,7 @@ class BinanceFeed:
         bsym_list = json.dumps(list(self.bin_to_pred.keys()), separators=(",", ":"))
         q_sym = quote(bsym_list, safe="")
 
+        tickers_1m = self._get_json(f"/api/v3/ticker?symbols={q_sym}&windowSize=1m")
         tickers_5m = self._get_json(f"/api/v3/ticker?symbols={q_sym}&windowSize=5m")
         books = self._get_json(f"/api/v3/ticker/bookTicker?symbols={q_sym}")
 
@@ -184,6 +185,12 @@ class BinanceFeed:
                 ask = float(b["askPrice"])
                 if bid > 0 and ask > 0:
                     book_map[pred_s] = (bid, ask)
+
+        m1_map: dict[str, tuple[float, float]] = {}
+        for t in tickers_1m:
+            pred_s = self.bin_to_pred.get(t["symbol"])
+            if pred_s:
+                m1_map[pred_s] = (float(t["priceChangePercent"]) / 100.0, float(t["quoteVolume"]))
 
         m5_map: dict[str, tuple[float, float, float]] = {}
         for t in tickers_5m:
@@ -202,17 +209,18 @@ class BinanceFeed:
             closes, highs, vols = hist
             bid_ask = book_map.get(pred_s)
             m5 = m5_map.get(pred_s)
+            m1 = m1_map.get(pred_s)
             live_px = ((bid_ask[0] + bid_ask[1]) / 2.0) if bid_ask else (m5[0] if m5 else closes[-1])
-            live_5m_ret = m5[1] if m5 else None
-            live_5m_vol = m5[2] if m5 else None
             snap = compute_symbol_snapshot(
                 symbol=pred_s,
                 closes_1m=closes,
                 highs_1m=highs,
                 vols_1m=vols,
                 live_price=live_px,
-                live_5m_ret=live_5m_ret,
-                live_5m_vol=live_5m_vol,
+                live_5m_ret=m5[1] if m5 else None,
+                live_5m_vol=m5[2] if m5 else None,
+                live_1m_ret=m1[0] if m1 else None,
+                live_1m_vol=m1[1] if m1 else None,
             )
             if snap is not None:
                 snaps[pred_s] = snap
