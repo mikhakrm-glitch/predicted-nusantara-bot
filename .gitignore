@@ -1,0 +1,10 @@
+.env
+*.env
+.makefun/
+__pycache__/
+*.pyc
+*.log
+*.tmp
+state/
+secrets/
+node_modules/
