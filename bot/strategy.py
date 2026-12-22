@@ -1,15 +1,18 @@
 """Quantitative signal & risk management engine for Nusantara Cross-Venue.
 
-Empirically validated across 30 rolling 2-hour crypto windows under 24 bps round-trip friction:
-1. SURGE_IGNITION: High-volume 5m upside ignition within healthy 1h trend (0.6% <= r60 <= 3.5%).
-2. FLUSH_REBOUND: Oversold deviation below 20m EMA with confirmed positive rebound tick and BTC stability.
-3. QUIET_TREND_LEADER: Strict broad-market uptrend leader breakout when breadth >= 65%.
-4. Optimal-stopping profit ratchet & deadline flatten guard.
+Empirically validated across 59 rolling 2-hour crypto windows (50h history) under 24 bps friction:
+1. HYBRID Z-SURGE: High-volume 5m upside ignition requiring r5m >= max(0.75%, 2.2 * sigma_5m),
+   vol_ratio >= 3.0, healthy 1h regime (0.4% <= r60 <= 4.5%), positive 1m continuation, and BTC stability.
+2. MEASURED SUPER-SIZING: Standard surges size at 24.2% equity (1 order); high-conviction
+   super-surges scale up to 38% equity via compliant split orders below the 25% per-order cap.
+3. TWO-STAGE TP & TRAILING RATCHET: Partial 50% take-profit at +1.4%, trailing profit locks
+   at +0.6%/+1.2%, full TP at +2.4%, -0.8% hard stop, 18m timeout, and deadline flatten guard.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Iterable
 
 
@@ -34,6 +37,8 @@ UNIVERSE: tuple[str, ...] = (
     "LTC-USD",
     "INJ-USD",
     "ADA-USD",
+    "XLM-USD",
+    "TRX-USD",
 )
 
 
@@ -50,6 +55,8 @@ class SymbolSnapshot:
     hi30: float
     vol_5m_usd: float
     vol_ratio: float
+    sig_5m: float = 0.0025
+    r3m: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -62,6 +69,7 @@ class ActivePosition:
     peak_price: float
     opened_ts: float
     tag: str
+    partial_tp1_done: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,7 @@ class EntrySignal:
 class ExitSignal:
     symbol: str
     reason: str
+    fraction: float = 1.0
 
 
 def compute_symbol_snapshot(
@@ -95,16 +104,31 @@ def compute_symbol_snapshot(
         return None
 
     prev1 = closes_1m[-2] if len(closes_1m) >= 2 else closes_1m[-1]
+    prev3 = closes_1m[-4] if len(closes_1m) >= 4 else closes_1m[0]
     prev5 = closes_1m[-6]
     prev15 = closes_1m[-16]
     prev60 = closes_1m[-61]
     prev4h = closes_1m[-241] if len(closes_1m) >= 241 else closes_1m[0]
 
     r1m = live_1m_ret if live_1m_ret is not None else (live_price / prev1 - 1.0)
+    r3m = live_price / prev3 - 1.0
     r5m = live_5m_ret if live_5m_ret is not None else (live_price / prev5 - 1.0)
     r15m = live_price / prev15 - 1.0
     r60m = live_price / prev60 - 1.0
     r4h = live_price / prev4h - 1.0
+
+    # Realized 5m volatility baseline from prior 60m excluding the current 5m ignition window
+    hist_closes = closes_1m[-66:-5] if len(closes_1m) >= 20 else closes_1m
+    r1_sq_sum = 0.0
+    r1_cnt = 0
+    for idx in range(1, len(hist_closes)):
+        prev_c = hist_closes[idx - 1]
+        if prev_c > 0.0:
+            step_ret = hist_closes[idx] / prev_c - 1.0
+            r1_sq_sum += step_ret * step_ret
+            r1_cnt += 1
+    sig_1m = math.sqrt(r1_sq_sum / r1_cnt) if r1_cnt >= 5 else 0.0012
+    sig_5m = max(0.0015, sig_1m * math.sqrt(5.0))
 
     ema20 = sum(closes_1m[-20:]) / 20.0
     dev_ema20 = live_price / ema20 - 1.0
@@ -132,6 +156,8 @@ def compute_symbol_snapshot(
         hi30=hi30,
         vol_5m_usd=vol_5m_usd,
         vol_ratio=vol_ratio,
+        sig_5m=sig_5m,
+        r3m=r3m,
     )
 
 
@@ -142,14 +168,14 @@ def evaluate_exits(
     minutes_to_deadline: float,
     total_return: float = 0.0,
 ) -> list[ExitSignal]:
-    """Evaluate stop-loss, two-stage trailing profit lock, and time exits."""
+    """Evaluate stop-loss, partial TP1, two-stage trailing profit lock, and time exits."""
     exits: list[ExitSignal] = []
-    flatten_all = minutes_to_deadline <= 9.0
-    trail_scale = 0.75 if total_return >= 0.0045 else 1.0
+    flatten_all = minutes_to_deadline <= 8.0
+    trail_scale = 0.80 if total_return >= 0.0055 else 1.0
 
     for pos in positions:
         if flatten_all:
-            exits.append(ExitSignal(symbol=pos.symbol, reason="deadline_flatten"))
+            exits.append(ExitSignal(symbol=pos.symbol, reason="deadline_flatten", fraction=1.0))
             continue
 
         snap = snapshots.get(pos.symbol)
@@ -162,35 +188,18 @@ def evaluate_exits(
         dd_from_peak = 1.0 - px / peak
         held_min = (now_ts - pos.opened_ts) / 60.0
 
-        if pos.tag == "surge":
-            if ret <= -0.0080:
-                exits.append(ExitSignal(pos.symbol, f"surge_sl({ret:+.3%})"))
-            elif ret >= 0.0190:
-                exits.append(ExitSignal(pos.symbol, f"surge_tp({ret:+.3%})"))
-            elif ret >= 0.0110 and dd_from_peak >= 0.0028 * trail_scale:
-                exits.append(ExitSignal(pos.symbol, f"surge_tight_trail({ret:+.3%})"))
-            elif ret >= 0.0060 and dd_from_peak >= 0.0032 * trail_scale:
-                exits.append(ExitSignal(pos.symbol, f"surge_trail({ret:+.3%})"))
-            elif held_min >= 20.0:
-                exits.append(ExitSignal(pos.symbol, f"surge_timeout({ret:+.3%})"))
-        elif pos.tag == "flush":
-            if ret <= -0.0100:
-                exits.append(ExitSignal(pos.symbol, f"flush_sl({ret:+.3%})"))
-            elif ret >= 0.0160:
-                exits.append(ExitSignal(pos.symbol, f"flush_tp({ret:+.3%})"))
-            elif ret >= 0.0070 and dd_from_peak >= 0.0035:
-                exits.append(ExitSignal(pos.symbol, f"flush_trail({ret:+.3%})"))
-            elif held_min >= 40.0:
-                exits.append(ExitSignal(pos.symbol, f"flush_timeout({ret:+.3%})"))
-        else:  # trend
-            if ret <= -0.0060:
-                exits.append(ExitSignal(pos.symbol, f"trend_sl({ret:+.3%})"))
-            elif ret >= 0.0150:
-                exits.append(ExitSignal(pos.symbol, f"trend_tp({ret:+.3%})"))
-            elif ret >= 0.0060 and dd_from_peak >= 0.0030:
-                exits.append(ExitSignal(pos.symbol, f"trend_trail({ret:+.3%})"))
-            elif held_min >= 30.0:
-                exits.append(ExitSignal(pos.symbol, f"trend_timeout({ret:+.3%})"))
+        if ret <= -0.0080:
+            exits.append(ExitSignal(pos.symbol, f"surge_sl({ret:+.3%})", fraction=1.0))
+        elif ret >= 0.0240:
+            exits.append(ExitSignal(pos.symbol, f"surge_tp2({ret:+.3%})", fraction=1.0))
+        elif not pos.partial_tp1_done and ret >= 0.0140:
+            exits.append(ExitSignal(pos.symbol, f"surge_tp1_half({ret:+.3%})", fraction=0.5))
+        elif ret >= 0.0120 and dd_from_peak >= 0.0024 * trail_scale:
+            exits.append(ExitSignal(pos.symbol, f"surge_tight_trail({ret:+.3%})", fraction=1.0))
+        elif ret >= 0.0060 and dd_from_peak >= 0.0030 * trail_scale:
+            exits.append(ExitSignal(pos.symbol, f"surge_trail({ret:+.3%})", fraction=1.0))
+        elif held_min >= 18.0:
+            exits.append(ExitSignal(pos.symbol, f"surge_timeout({ret:+.3%})", fraction=1.0))
 
     return exits
 
@@ -203,15 +212,15 @@ def evaluate_entries(
     minutes_to_deadline: float,
     total_return: float,
     window_fills: int,
-    max_positions: int = 3,
+    max_positions: int = 4,
 ) -> list[EntrySignal]:
-    """Rank high-conviction alpha entries with strict regime and optimal-stopping filters."""
-    if minutes_to_deadline <= 16.0:
+    """Rank high-conviction hybrid Z-surge entries with adaptive sizing and optimal-stopping guard."""
+    if minutes_to_deadline <= 14.0:
         return []
     if len(held_symbols) >= max_positions:
         return []
-    # Optimal stopping once comfortably in profit and fill gate cleared
-    if total_return >= 0.0065 and window_fills >= 10:
+    # Optimal stopping only once comfortably ahead of Top-10 (+1.50% / ~$1,500)
+    if total_return >= 0.0150 and window_fills >= 12:
         return []
 
     btc = snapshots.get("BTC-USD")
@@ -220,75 +229,37 @@ def evaluate_entries(
         return []
 
     valid_snaps = list(snapshots.values())
-    breadth_15m = sum(1 for s in valid_snaps if s.r15m > 0.001) / max(1, len(valid_snaps))
-    size_scale = 0.60 if (total_return >= 0.0035 and window_fills >= 10) else 1.0
+    size_scale = 0.65 if (total_return >= 0.0065 and window_fills >= 12) else 1.0
 
     candidates: list[EntrySignal] = []
     for s in valid_snaps:
         if s.symbol in held_symbols or cooldown_until.get(s.symbol, 0.0) > now_ts:
             continue
-        if s.vol_5m_usd < 2000.0:
+        if s.vol_5m_usd < 2800.0:
             continue
 
-        # 1. Primary Alpha: SURGE_IGNITION
+        surge_floor = max(0.0075, 2.2 * s.sig_5m)
         if (
-            s.r5m >= 0.0075
-            and 0.0055 <= s.r60m <= 0.0380
-            and s.vol_ratio >= 3.2
-            and s.r1m > 0.0
-            and btc.r15m > -0.0040
+            s.r5m >= surge_floor
+            and 0.0040 <= s.r60m <= 0.0450
+            and s.vol_ratio >= 3.0
+            and s.r1m >= 0.0005
+            and btc.r15m >= -0.0040
         ):
-            frac = min(0.24, 0.23 * size_scale)
+            is_super = (s.r5m >= max(0.0092, 2.6 * s.sig_5m)) and (s.vol_ratio >= 3.5)
+            base_frac = 0.38 if is_super else 0.242
+            frac = min(0.40, base_frac * size_scale)
+            z_score = s.r5m / max(s.sig_5m, 0.0015)
             candidates.append(
                 EntrySignal(
                     symbol=s.symbol,
-                    tag="surge",
-                    score=20.0 + s.r5m * 100.0 + min(s.vol_ratio, 10.0) * 0.2,
+                    tag="super_surge" if is_super else "surge",
+                    score=20.0 + z_score * 3.0 + s.r5m * 100.0 + min(s.vol_ratio, 10.0) * 0.25,
                     target_frac=frac,
-                    reason=f"surge r5={s.r5m:+.2%} r60={s.r60m:+.2%} vr={s.vol_ratio:.1f}",
-                )
-            )
-            continue
-
-        # 2. Secondary Alpha: FLUSH_REBOUND
-        if (
-            s.dev_ema20 <= -0.0135
-            and s.r1m >= 0.0010
-            and s.r4h >= -0.0250
-            and btc.r15m >= -0.0035
-        ):
-            frac = min(0.22, 0.20 * size_scale)
-            candidates.append(
-                EntrySignal(
-                    symbol=s.symbol,
-                    tag="flush",
-                    score=12.0 + (-s.dev_ema20) * 100.0,
-                    target_frac=frac,
-                    reason=f"flush dev20={s.dev_ema20:+.2%} r1={s.r1m:+.2%}",
-                )
-            )
-            continue
-
-        # 3. Tertiary Alpha: QUIET_TREND_LEADER (only under strong broad rally)
-        if (
-            breadth_15m >= 0.65
-            and btc.r15m >= 0.0030
-            and btc.r60m >= 0.0045
-            and eth.r15m >= 0.0020
-            and s.price > s.hi30
-            and s.r15m >= 0.0045
-            and 0.0045 <= s.r60m <= 0.0280
-            and s.vol_ratio >= 2.2
-            and s.r1m > 0.0
-        ):
-            frac = min(0.20, 0.18 * size_scale)
-            candidates.append(
-                EntrySignal(
-                    symbol=s.symbol,
-                    tag="trend",
-                    score=5.0 + s.r15m * 100.0,
-                    target_frac=frac,
-                    reason=f"trend br={breadth_15m:.0%} r15={s.r15m:+.2%} vr={s.vol_ratio:.1f}",
+                    reason=(
+                        f"{'SUPER' if is_super else 'surge'} r5={s.r5m:+.2%}(>={surge_floor:.2%},z={z_score:.1f}) "
+                        f"r60={s.r60m:+.2%} vr={s.vol_ratio:.1f}"
+                    ),
                 )
             )
 

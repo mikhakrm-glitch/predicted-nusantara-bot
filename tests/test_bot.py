@@ -18,6 +18,7 @@ from bot.strategy import (
     evaluate_entries,
     evaluate_exits,
 )
+from bot.trader import compute_partial_sell_qty
 from main import copy_bind_receipt
 
 
@@ -64,7 +65,7 @@ class TestPredictedBot(unittest.TestCase):
             highs,
             vols,
             live_price=101.0,
-            live_5m_ret=0.009,
+            live_5m_ret=0.0095,
             live_5m_vol=40000.0,
             live_1m_ret=0.004,
             live_1m_vol=9000.0,
@@ -72,11 +73,20 @@ class TestPredictedBot(unittest.TestCase):
         assert snap is not None
         btc = SymbolSnapshot("BTC-USD", 45000.0, 0.001, 0.002, 0.003, 0.004, 0.01, 0.001, 45100.0, 300000.0, 1.1)
         eth = SymbolSnapshot("ETH-USD", 1470.0, 0.001, 0.002, 0.003, 0.004, 0.01, 0.001, 1475.0, 200000.0, 1.1)
-        snaps = {"ALGO-USD": snap, "BTC-USD": btc, "ETH-USD": eth}
+        noisy = SymbolSnapshot("STRK-USD", 0.50, 0.002, 0.0085, 0.01, 0.012, 0.01, 0.005, 0.495, 50000.0, 4.0, sig_5m=0.0050)
+        snaps = {"ALGO-USD": snap, "STRK-USD": noisy, "BTC-USD": btc, "ETH-USD": eth}
         entries = evaluate_entries(snaps, set(), {}, 1000.0, 60.0, 0.0, 0)
-        self.assertTrue(any(e.symbol == "ALGO-USD" and e.tag == "surge" for e in entries))
+        self.assertEqual([e.symbol for e in entries], ["ALGO-USD"])
+        self.assertEqual(entries[0].tag, "super_surge")
+        self.assertGreater(entries[0].target_frac, 0.35)
 
-        pos = ActivePosition("ALGO-USD", "100", 100.0, 100.5, 100.0, 101.2, 500.0, "surge")
+        pos_tp1 = ActivePosition("ALGO-USD", "100", 100.0, 101.45, 100.0, 101.45, 500.0, "super_surge", partial_tp1_done=False)
+        exits_tp1 = evaluate_exits([pos_tp1], {"ALGO-USD": SymbolSnapshot("ALGO-USD", 101.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 101.45, 5000.0, 1.0)}, 600.0, 50.0)
+        self.assertEqual(len(exits_tp1), 1)
+        self.assertAlmostEqual(exits_tp1[0].fraction, 0.5)
+        self.assertEqual(compute_partial_sell_qty("100.0", 0.5, {"min_qty": "1", "qty_increment": "0.1"}), "50.0")
+
+        pos = ActivePosition("ALGO-USD", "50", 50.0, 100.5, 100.0, 101.2, 500.0, "super_surge", partial_tp1_done=True)
         exits = evaluate_exits([pos], {"ALGO-USD": SymbolSnapshot("ALGO-USD", 100.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 101.2, 5000.0, 1.0)}, 600.0, 50.0)
         self.assertEqual(len(exits), 1)
         self.assertIn("trail", exits[0].reason)
